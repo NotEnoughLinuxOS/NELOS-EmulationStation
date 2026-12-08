@@ -28,6 +28,7 @@ GuiMenu::GuiMenu(Window* window) : GuiComponent(window), mMenu(window, "MAIN MEN
 	// SOUND SETTINGS >
 	// UI SETTINGS >
 	// CONFIGURE INPUT >
+	// INFORMATION >
 	// QUIT >
 
 	// [version]
@@ -168,6 +169,17 @@ GuiMenu::GuiMenu(Window* window) : GuiComponent(window), mMenu(window, "MAIN MEN
 	addEntry("CONFIGURE INPUT", 0x777777FF, true, 
 		[this] { 
 			mWindow->pushGui(new GuiDetectDevice(mWindow, false, nullptr));
+	});
+
+	addEntry("INFORMATION", 0x777777FF, true,
+		[this] {
+			auto s = new GuiSettings(mWindow, "INFORMATION");
+
+			// OrangeOS version
+			auto orangeos_version = std::make_shared<TextComponent>(mWindow, ORANGEOS_VERSION_STRING, Font::get(FONT_SIZE_MEDIUM), 0x777777FF);
+			s->addWithLabel("ORANGEOS VERSION", orangeos_version);
+
+			mWindow->pushGui(s);
 	});
 
 	addEntry("QUIT", 0x777777FF, true, 

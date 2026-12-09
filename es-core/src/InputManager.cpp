@@ -48,14 +48,27 @@ void InputManager::init()
 
 	SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, 
 		Settings::getInstance()->getBool("BackgroundJoystickInput") ? "1" : "0");
-	SDL_InitSubSystem(SDL_INIT_JOYSTICK);
-	SDL_JoystickEventState(SDL_ENABLE);
-
-	// first, open all currently present joysticks
-	int numJoysticks = SDL_NumJoysticks();
-	for(int i = 0; i < numJoysticks; i++)
+	// Initialize both SDL input APIs.  The raw joystick API is still used for
+	// configuration and input mapping, while the GameController subsystem lets
+	// SDL apply its platform/controller mappings where available.
+	bool joystickReady = SDL_InitSubSystem(SDL_INIT_JOYSTICK) >= 0;
+	if(!joystickReady)
+		LOG(LogError) << "Could not initialize SDL joystick subsystem: " << SDL_GetError();
+	else
 	{
-		addJoystickByDeviceIndex(i);
+		if(SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) < 0)
+			LOG(LogWarning) << "Could not initialize SDL GameController subsystem: " << SDL_GetError();
+		else
+			LOG(LogInfo) << "SDL GameController subsystem initialized.";
+
+		SDL_JoystickEventState(SDL_ENABLE);
+		SDL_GameControllerEventState(SDL_ENABLE);
+
+		// Open all devices already connected before EmulationStation starts.
+		int numJoysticks = SDL_NumJoysticks();
+		LOG(LogInfo) << "SDL reports " << numJoysticks << " joystick device(s).";
+		for(int i = 0; i < numJoysticks; i++)
+			addJoystickByDeviceIndex(i);
 	}
 
 	mKeyboardInputConfig = new InputConfig(DEVICE_KEYBOARD, "Keyboard", KEYBOARD_GUID_STRING);
@@ -68,10 +81,26 @@ void InputManager::addJoystickByDeviceIndex(int id)
 	
 	// open joystick & add to our list
 	SDL_Joystick* joy = SDL_JoystickOpen(id);
-	assert(joy);
+	if(joy == NULL)
+	{
+		LOG(LogError) << "Could not open joystick device " << id << ": " << SDL_GetError();
+		return;
+	}
 
-	// add it to our list so we can close it again later
+	// Device indices can be reused after hot-plugging. Avoid creating duplicate
+	// configs if SDL reports an already-open instance again.
 	SDL_JoystickID joyId = SDL_JoystickInstanceID(joy);
+	if(joyId < 0)
+	{
+		LOG(LogError) << "Could not obtain SDL joystick instance ID: " << SDL_GetError();
+		SDL_JoystickClose(joy);
+		return;
+	}
+	if(mJoysticks.find(joyId) != mJoysticks.end())
+	{
+		SDL_JoystickClose(joy);
+		return;
+	}
 	mJoysticks[joyId] = joy;
 
 	char guid[65];
@@ -86,25 +115,34 @@ void InputManager::addJoystickByDeviceIndex(int id)
 		LOG(LogInfo) << "Added known joystick " << SDL_JoystickName(joy) << " (instance ID: " << joyId << ", device index: " << id << ")";
 	}
 
-	// set up the prevAxisValues
+	// set up the prevAxisValues (allocate at least one slot so devices with no
+	// axes are still represented safely).
 	int numAxes = SDL_JoystickNumAxes(joy);
-	mPrevAxisValues[joyId] = new int[numAxes];
-	std::fill(mPrevAxisValues[joyId], mPrevAxisValues[joyId] + numAxes, 0); //initialize array to 0
+	mPrevAxisValues[joyId] = new int[numAxes > 0 ? numAxes : 1];
+	std::fill(mPrevAxisValues[joyId], mPrevAxisValues[joyId] + (numAxes > 0 ? numAxes : 1), 0); //initialize array to 0
+	LOG(LogInfo) << "Joystick capabilities: " << SDL_JoystickNumButtons(joy) << " buttons, "
+		<< numAxes << " axes, " << SDL_JoystickNumHats(joy) << " hats.";
 }
 
 void InputManager::removeJoystickByJoystickID(SDL_JoystickID joyId)
 {
 	assert(joyId != -1);
 
-	// delete old prevAxisValues
+	// delete old prevAxisValues and config only when they exist; hot-unplug
+	// notifications can arrive after a device was already removed.
 	auto axisIt = mPrevAxisValues.find(joyId);
-	delete[] axisIt->second;
-	mPrevAxisValues.erase(axisIt);
+	if(axisIt != mPrevAxisValues.end())
+	{
+		delete[] axisIt->second;
+		mPrevAxisValues.erase(axisIt);
+	}
 
-	// delete old InputConfig
 	auto it = mInputConfigs.find(joyId);
-	delete it->second;
-	mInputConfigs.erase(it);
+	if(it != mInputConfigs.end())
+	{
+		delete it->second;
+		mInputConfigs.erase(it);
+	}
 
 	// close the joystick
 	auto joyIt = mJoysticks.find(joyId);
@@ -147,6 +185,8 @@ void InputManager::deinit()
 	}
 
 	SDL_JoystickEventState(SDL_DISABLE);
+	SDL_GameControllerEventState(SDL_DISABLE);
+	SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
 	SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
 }
 
@@ -155,16 +195,16 @@ int InputManager::getButtonCountByDevice(SDL_JoystickID id)
 {
 	if(id == DEVICE_KEYBOARD)
 		return 120; //it's a lot, okay.
-	else
-		return SDL_JoystickNumButtons(mJoysticks[id]);
+	auto it = mJoysticks.find(id);
+	return it == mJoysticks.end() ? 0 : SDL_JoystickNumButtons(it->second);
 }
 
 InputConfig* InputManager::getInputConfigByDevice(int device)
 {
 	if(device == DEVICE_KEYBOARD)
 		return mKeyboardInputConfig;
-	else
-		return mInputConfigs[device];
+	auto it = mInputConfigs.find(device);
+	return it == mInputConfigs.end() ? NULL : it->second;
 }
 
 bool InputManager::parseEvent(const SDL_Event& ev, Window* window)
@@ -173,8 +213,14 @@ bool InputManager::parseEvent(const SDL_Event& ev, Window* window)
 	switch(ev.type)
 	{
 	case SDL_JOYAXISMOTION:
+	{
+		auto joyIt = mJoysticks.find(ev.jaxis.which);
+		auto axisIt = mPrevAxisValues.find(ev.jaxis.which);
+		if(joyIt == mJoysticks.end() || axisIt == mPrevAxisValues.end() ||
+			ev.jaxis.axis >= SDL_JoystickNumAxes(joyIt->second))
+			return false;
 		//if it switched boundaries
-		if((abs(ev.jaxis.value) > DEADZONE) != (abs(mPrevAxisValues[ev.jaxis.which][ev.jaxis.axis]) > DEADZONE))
+		if((abs(ev.jaxis.value) > DEADZONE) != (abs(axisIt->second[ev.jaxis.axis]) > DEADZONE))
 		{
 			int normValue;
 			if(abs(ev.jaxis.value) <= DEADZONE)
@@ -189,15 +235,24 @@ bool InputManager::parseEvent(const SDL_Event& ev, Window* window)
 			causedEvent = true;
 		}
 
-		mPrevAxisValues[ev.jaxis.which][ev.jaxis.axis] = ev.jaxis.value;
+		axisIt->second[ev.jaxis.axis] = ev.jaxis.value;
 		return causedEvent;
+	}
 
 	case SDL_JOYBUTTONDOWN:
 	case SDL_JOYBUTTONUP:
+		if(mJoysticks.find(ev.jbutton.which) == mJoysticks.end() ||
+			ev.jbutton.button >= SDL_JoystickNumButtons(mJoysticks[ev.jbutton.which]))
+			return false;
+		LOG(LogDebug) << "Joystick " << ev.jbutton.which << " button " << (int)ev.jbutton.button
+			<< (ev.jbutton.state == SDL_PRESSED ? " pressed" : " released") << ".";
 		window->input(getInputConfigByDevice(ev.jbutton.which), Input(ev.jbutton.which, TYPE_BUTTON, ev.jbutton.button, ev.jbutton.state == SDL_PRESSED, false));
 		return true;
 
 	case SDL_JOYHATMOTION:
+		if(mJoysticks.find(ev.jhat.which) == mJoysticks.end() ||
+			ev.jhat.hat >= SDL_JoystickNumHats(mJoysticks[ev.jhat.which]))
+			return false;
 		window->input(getInputConfigByDevice(ev.jhat.which), Input(ev.jhat.which, TYPE_HAT, ev.jhat.hat, ev.jhat.value, false));
 		return true;
 
@@ -230,11 +285,13 @@ bool InputManager::parseEvent(const SDL_Event& ev, Window* window)
 		break;
 
 	case SDL_JOYDEVICEADDED:
+		LOG(LogInfo) << "SDL joystick connected at device index " << ev.jdevice.which << ".";
 		addJoystickByDeviceIndex(ev.jdevice.which); // ev.jdevice.which is a device index
 		return true;
 
 	case SDL_JOYDEVICEREMOVED:
-		removeJoystickByJoystickID(ev.jdevice.which); // ev.jdevice.which is an SDL_JoystickID (instance ID)
+		LOG(LogInfo) << "SDL joystick disconnected (instance ID " << ev.jdevice.which << ").";
+		removeJoystickByJoystickID(ev.jdevice.which); // instance ID, not device index
 		return false;
 	}
 
@@ -350,7 +407,7 @@ int InputManager::getNumConfiguredDevices()
 			num++;
 	}
 
-	if(mKeyboardInputConfig->isConfigured())
+	if(mKeyboardInputConfig != NULL && mKeyboardInputConfig->isConfigured())
 		num++;
 
 	return num;
